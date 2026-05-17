@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
+use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use gst::prelude::*;
 
 use crate::config::Config;
 use crate::feed::{AudioFeed, VideoFeed};
@@ -16,39 +16,50 @@ impl Player {
     pub fn new(config: &Config) -> Result<Self> {
         let pipeline = gst::Pipeline::default();
 
+        let (fps_num, fps_den) = config.framerate;
+
         // video branch: appsrc ! h264parse ! vah264dec ! video_sink
         let video_appsrc = gst::ElementFactory::make("appsrc")
             .name("video_src")
             .build()?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("element is not AppSrc"))?;
-        video_appsrc.set_caps(Some(&gst::Caps::builder("video/x-h264").build()));
-        video_appsrc.set_format(gst::Format::Bytes);
+        video_appsrc.set_caps(Some(
+            &gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .field(
+                    "framerate",
+                    gst::Fraction::new(fps_num as i32, fps_den as i32),
+                )
+                .build(),
+        ));
+        video_appsrc.set_format(gst::Format::Time);
 
         let h264parse = gst::ElementFactory::make("h264parse").build()?;
         let vah264dec = gst::ElementFactory::make("vah264dec").build()?;
         let video_sink = config.output.make_video_sink()?;
 
-        // audio branch: appsrc ! alsasink
+        // audio branch: appsrc ! alsasink  (no wavparse, pushing raw PCM)
         let audio_appsrc = gst::ElementFactory::make("appsrc")
             .name("audio_src")
             .build()?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("element is not AppSrc"))?;
         audio_appsrc.set_caps(Some(&config.audio.appsrc_caps()));
-        audio_appsrc.set_format(gst::Format::Bytes);
+        audio_appsrc.set_format(gst::Format::Time);
 
-        let audio_parsers = config.audio.parser_elements()?;
         let alsasink = gst::ElementFactory::make("alsasink")
             .property("sync", true)
             .build()?;
 
-        pipeline.add_many([video_appsrc.upcast_ref(), &h264parse, &vah264dec, &video_sink])?;
-        pipeline.add(&audio_appsrc)?;
-        for el in &audio_parsers {
-            pipeline.add(el)?;
-        }
-        pipeline.add(&alsasink)?;
+        pipeline.add_many([
+            video_appsrc.upcast_ref(),
+            &h264parse,
+            &vah264dec,
+            &video_sink,
+        ])?;
+        pipeline.add_many([audio_appsrc.upcast_ref(), &alsasink])?;
 
         gst::Element::link_many([
             video_appsrc.upcast_ref(),
@@ -58,10 +69,8 @@ impl Player {
         ])
         .context("linking video branch")?;
 
-        let mut audio_chain: Vec<&gst::Element> = vec![audio_appsrc.upcast_ref()];
-        audio_chain.extend(audio_parsers.iter().map(|e| e as &gst::Element));
-        audio_chain.push(&alsasink);
-        gst::Element::link_many(&audio_chain).context("linking audio branch")?;
+        gst::Element::link_many([audio_appsrc.upcast_ref(), &alsasink])
+            .context("linking audio branch")?;
 
         Ok(Self {
             pipeline,

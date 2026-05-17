@@ -1,10 +1,6 @@
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 
-pub struct Nalu(pub Vec<u8>);
-
-pub struct AudioFrame(pub Vec<u8>);
-
 #[derive(Clone)]
 pub struct VideoFeed(gst_app::AppSrc);
 
@@ -13,8 +9,22 @@ impl VideoFeed {
         Self(src)
     }
 
-    pub fn push(&self, nalu: Nalu) -> Result<(), gst::FlowError> {
-        self.0.push_buffer(gst::Buffer::from_slice(nalu.0)).map(|_| ())
+    /// Push one Access Unit with explicit PTS, DTS and per-frame duration
+    pub fn push_at(
+        &self,
+        data: &[u8],
+        pts: gst::ClockTime,
+        dts: gst::ClockTime,
+        duration: gst::ClockTime,
+    ) -> Result<(), gst::FlowError> {
+        let mut buf = gst::Buffer::from_slice(data.to_vec());
+        {
+            let buf_mut = buf.get_mut().expect("buffer has no other owners");
+            buf_mut.set_pts(pts);
+            buf_mut.set_dts(dts);
+            buf_mut.set_duration(duration);
+        }
+        self.0.push_buffer(buf).map(|_| ())
     }
 
     pub fn eos(&self) {
@@ -30,8 +40,20 @@ impl AudioFeed {
         Self(src)
     }
 
-    pub fn push(&self, frame: AudioFrame) -> Result<(), gst::FlowError> {
-        self.0.push_buffer(gst::Buffer::from_slice(frame.0)).map(|_| ())
+    /// Push a PCM buffer with explicit PTS and total duration
+    pub fn push_at(
+        &self,
+        data: &[u8],
+        pts: gst::ClockTime,
+        duration: gst::ClockTime,
+    ) -> Result<(), gst::FlowError> {
+        let mut buf = gst::Buffer::from_slice(data.to_vec());
+        {
+            let buf_mut = buf.get_mut().expect("buffer has no other owners");
+            buf_mut.set_pts(pts);
+            buf_mut.set_duration(duration);
+        }
+        self.0.push_buffer(buf).map(|_| ())
     }
 
     pub fn eos(&self) {
