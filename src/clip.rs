@@ -1,68 +1,72 @@
 use anyhow::{Result, bail};
 use gstreamer as gst;
 
-use crate::annex_b;
+use crate::annex_b::{self, FieldPacking};
 use crate::wav_parse::{self, WavInfo};
 
 const NSEC_PER_SEC: u64 = 1_000_000_000;
 
-/// A video+audio clip cropped to the same minimum duration, aligned to a frame boundary
+/// A video+audio clip cropped to the same minimum duration, aligned to an AU boundary
 #[derive(Clone)]
 pub struct Clip {
-    /// One entry per frame: the concatenated bytes of all NALUs in that Access Unit
+    /// One entry per Access Unit: the concatenated bytes of all NALUs in that AU
     pub aus: Vec<Vec<u8>>,
-    pub frame_count: u64,
+    pub au_count: u64,
+    /// AU presentation rate as `(time_scale, 2*num_units_in_tick)` from the SPS VUI
+    /// AU duration = denominator / numerator seconds
+    pub au_rate: (u32, u32),
+    /// How fields are packed into AUs (from SPS `frame_mbs_only_flag`)
+    pub field_packing: FieldPacking,
     /// Raw PCM samples (interleaved, without WAV header) after crop
     pub pcm: Vec<u8>,
     pub wav_info: WavInfo,
-    /// Framerate as `(numerator, denominator)`, e.g. `(50, 1)`
-    pub fps: (u32, u32),
-    /// Exact clip duration = `frame_count * frame_duration()`
+    /// Total clip duration = `au_count * au_duration()`
     pub duration: gst::ClockTime,
 }
 
 impl Clip {
     /// Parse `h264` (Annex B) and `wav` (full file bytes)
-    /// crop both tracks to the minimum duration aligned to a complete frame boundary
-    pub fn load(h264: &[u8], wav: &[u8], fps: (u32, u32)) -> Result<Self> {
-        let (fps_num, fps_den) = fps;
-        if fps_num == 0 || fps_den == 0 {
-            bail!("invalid framerate {fps_num}/{fps_den}");
-        }
-
+    /// auto-detect AU timing from the SPS VUI
+    /// then crop both tracks to the minimum duration aligned to an AU boundary
         // --- Video ---
         let nalus = annex_b::split(h264);
+        let sps = annex_b::parse_sps(&nalus)
+            .ok_or_else(|| anyhow::anyhow!("H264 stream contains no SPS"))?;
+        let au_rate = sps
+            .au_rate
+            .ok_or_else(|| anyhow::anyhow!("SPS VUI has no timing_info — cannot detect AU rate"))?;
+
         let aus_typed = annex_b::into_access_units(nalus);
         let n_aus = aus_typed.len() as u64;
         if n_aus == 0 {
-            bail!("no video frames found in H264 stream");
+            bail!("no Access Units found in H264 stream");
         }
 
-        // frame_duration in nanoseconds = NSEC * fps_den / fps_num
-        let frame_ns = NSEC_PER_SEC * fps_den as u64 / fps_num as u64;
-        let video_dur_ns = n_aus * frame_ns;
+        // AU duration from SPS VUI
+        // num = au_rate.1 (= 2*num_units_in_tick), den = au_rate.0 (= time_scale)
+        let au_dur_ns = NSEC_PER_SEC * au_rate.1 as u64 / au_rate.0 as u64;
+        let video_dur_ns = n_aus * au_dur_ns;
 
         // --- Audio ---
         let wav_info = wav_parse::parse(wav)?;
         let n_samples = wav_info.sample_count;
         let audio_dur_ns = n_samples * NSEC_PER_SEC / wav_info.sample_rate as u64;
 
-        // --- Crop to minimum, frame-aligned ---
+        // --- Crop to minimum, AU-aligned ---
         let min_dur_ns = video_dur_ns.min(audio_dur_ns);
-        let keep_frames = min_dur_ns / frame_ns;
-        if keep_frames == 0 {
-            bail!("clip too short: no complete frame fits in minimum duration");
+        let keep_aus = min_dur_ns / au_dur_ns;
+        if keep_aus == 0 {
+            bail!("clip too short: no complete AU fits in minimum duration");
         }
 
-        // Exact sample count such that audio_dur == video_dur (integer arithmetic):
-        // keep_samples = keep_frames * sample_rate * fps_den / fps_num
+        // Exact sample count matching the video duration
         let keep_samples =
-            keep_frames * wav_info.sample_rate as u64 * fps_den as u64 / fps_num as u64;
+            keep_aus * wav_info.sample_rate as u64 * au_rate.1 as u64 / au_rate.0 as u64;
 
-        // Flatten AUs, keeping only the first `keep_frames`
+        // Flatten AUs, keeping only the first `keep_aus`
         let aus: Vec<Vec<u8>> = aus_typed
             .into_iter()
-            .take(keep_frames as usize)
+            .take(keep_aus as usize)
             .map(|au| annex_b::au_to_bytes(&au))
             .collect();
 
@@ -72,21 +76,22 @@ impl Clip {
         let pcm_end = (pcm_start + pcm_byte_count).min(wav.len());
         let pcm = wav[pcm_start..pcm_end].to_vec();
 
-        let duration = gst::ClockTime::from_nseconds(keep_frames * frame_ns);
+        let duration = gst::ClockTime::from_nseconds(keep_aus * au_dur_ns);
 
         Ok(Self {
             aus,
-            frame_count: keep_frames,
+            au_count: keep_aus,
+            au_rate,
+            field_packing: sps.field_packing,
             pcm,
             wav_info,
-            fps,
             duration,
         })
     }
 
-    /// Duration of one video frame
-    pub fn frame_duration(&self) -> gst::ClockTime {
-        let ns = NSEC_PER_SEC * self.fps.1 as u64 / self.fps.0 as u64;
+    /// Duration of one Access Unit (the buffer pushed to appsrc)
+    pub fn au_duration(&self) -> gst::ClockTime {
+        let ns = NSEC_PER_SEC * self.au_rate.1 as u64 / self.au_rate.0 as u64;
         gst::ClockTime::from_nseconds(ns)
     }
 }

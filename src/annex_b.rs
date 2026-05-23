@@ -139,3 +139,51 @@ pub fn into_access_units(nalus: Vec<Nalu>) -> Vec<Vec<Nalu>> {
 pub fn au_to_bytes(au: &[Nalu]) -> Vec<u8> {
     au.iter().flat_map(|n| n.data.iter().copied()).collect()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldPacking {
+    /// `frame_mbs_only_flag = 1`: each AU is a complete frame (progressive or MBAFF frame-coded)
+    FrameCoded,
+    /// `frame_mbs_only_flag = 0`: each AU is a single field (MBAFF or pure field-coded)
+    FieldCoded,
+}
+
+pub struct SpsInfo {
+    /// `(time_scale, 2 * num_units_in_tick)` from VUI timing_info
+    /// AU duration in seconds = denominator / numerator
+    /// `None` when `timing_info_present_flag = 0`
+    pub au_rate: Option<(u32, u32)>,
+    pub field_packing: FieldPacking,
+}
+
+/// Parse the first SPS NALU in `nalus` and return VUI timing + field-packing
+pub fn parse_sps(nalus: &[Nalu]) -> Option<SpsInfo> {
+    use h264_reader::nal::sps::{FrameMbsFlags, SeqParameterSet};
+    use h264_reader::rbsp::{BitReader, decode_nal};
+
+    let sps_nalu = nalus.iter().find(|n| n.kind == NaluType::Sps)?;
+    // decode_nal expects bytes from the NAL header onward (no start code)
+    // It skips the NAL header byte and removes emulation prevention bytes
+    let after_sc = sps_nalu.data.iter().position(|&b| b == 0x01)? + 1;
+    let nal_with_header = sps_nalu.data.get(after_sc..)?;
+    let rbsp = decode_nal(nal_with_header).ok()?;
+
+    let sps =
+        SeqParameterSet::from_bits(BitReader::new(std::io::Cursor::new(rbsp.as_ref()))).ok()?;
+
+    let field_packing = match sps.frame_mbs_flags {
+        FrameMbsFlags::Frames => FieldPacking::FrameCoded,
+        FrameMbsFlags::Fields { .. } => FieldPacking::FieldCoded,
+    };
+
+    let au_rate = sps
+        .vui_parameters
+        .as_ref()
+        .and_then(|vui| vui.timing_info.as_ref())
+        .map(|t| (t.time_scale, 2 * t.num_units_in_tick));
+
+    Some(SpsInfo {
+        au_rate,
+        field_packing,
+    })
+}

@@ -15,12 +15,11 @@ use player::Player;
 fn load_clip(name: &str, fps: (u32, u32)) -> Result<Clip> {
     let h264 = std::fs::read(format!("{name}.h264"))?;
     let wav = std::fs::read(format!("{name}.wav"))?;
-    let clip = Clip::load(&h264, &wav, fps)?;
+    let au_hz = clip.au_rate.0 as f64 / clip.au_rate.1 as f64;
+    let dur_s = clip.duration.nseconds() as f64 / 1e9;
     eprintln!(
-        "{name}: {} frames, duration {:.3}s, {} PCM bytes",
-        clip.frame_count,
-        clip.duration.nseconds() as f64 / 1e9,
-        clip.pcm.len(),
+        "{name}: {dur_s:.3}s — {} AUs @ {au_hz:.2}/s — {:?}",
+        clip.au_count, clip.field_packing,
     );
     Ok(clip)
 }
@@ -28,11 +27,13 @@ fn load_clip(name: &str, fps: (u32, u32)) -> Result<Clip> {
 fn main() -> Result<()> {
     gst::init()?;
 
-    let fps = (60u32, 1u32);
-    let clips = vec![load_clip("testdata/latency", fps)?];
+    let clips = vec![
+        load_clip("testdata/sigla_sera", scan_mode)?,
+        load_clip("testdata/latency", scan_mode)?,
+    ];
 
     let config = Config {
-        framerate: fps,
+        framerate: clips[0].au_rate, // auto-detected from SPS VUI
         resolution: (1920, 1080),
         output: Output::Wayland,
         audio: AudioCaps::Raw {
@@ -49,10 +50,11 @@ fn main() -> Result<()> {
     std::thread::spawn(move || {
         let mut cursor = gst::ClockTime::ZERO;
         for clip in &clips_v {
-            let fdur = clip.frame_duration();
+            // Transpose data amount to time per Access Unit
+            let au_dur = clip.au_duration();
             for (i, au) in clip.aus.iter().enumerate() {
-                let pts = cursor + gst::ClockTime::from_nseconds(i as u64 * fdur.nseconds());
-                vf.push_at(au, pts, pts, fdur).unwrap();
+                let pts = cursor + gst::ClockTime::from_nseconds(i as u64 * au_dur.nseconds());
+                vf.push_at(au, pts, pts, au_dur).unwrap();
             }
             cursor += clip.duration;
         }
